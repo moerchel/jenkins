@@ -79,7 +79,8 @@ jobs:
       # Upload of Trivy results to the Security tab
       security-events: write
     outputs:
-      release: ${{ steps.decide.outputs.release }}
+      release: ${{ steps.target.outputs.release }}
+      target: ${{ steps.target.outputs.target }}
       version: ${{ steps.prepare.outputs.version }}
       title: ${{ steps.prepare.outputs.title }}
       notes: ${{ steps.prepare.outputs.notes }}
@@ -296,10 +297,55 @@ jobs:
             echo "release=$release"
           } >> "$GITHUB_OUTPUT"
 
+      # A release tag on a commit whose workflow files differ from the
+      # default branch needs the "workflows" permission, which the
+      # GITHUB_TOKEN can't get. If more commits were merged in the meantime:
+      #   only files from paths-ignore changed -> release on the newest commit
+      #                                           (same image, no run follows)
+      #   other files changed                  -> no release and no version tag
+      #                                           here, the newer run creates them
+      - name: Check for newer commits
+        id: target
+        if: steps.decide.outputs.release == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          head=$(gh api "repos/$GITHUB_REPOSITORY/commits/$BRANCH" --jq .sha)
+          release=true
+          target=$GITHUB_SHA
+          if [ "$head" != "$GITHUB_SHA" ]; then
+            echo "$BRANCH moved on to $head"
+            gh api "repos/$GITHUB_REPOSITORY/compare/$GITHUB_SHA...$head" --jq '.status, .files[].filename' > newer.txt
+            if [ "$(head -n 1 newer.txt)" != ahead ]; then
+              release=false
+            else
+              # Keep in sync with paths-ignore above
+              while read -r file; do
+                echo "changed: $file"
+                case $file in
+                  *.md | LICENSE | .github/dependabot.yml | .github/workflows/cleanup-packages.yml) ;;
+                  *) release=false ;;
+                esac
+              done < <(tail -n +2 newer.txt)
+              if [ "$release" = true ]; then target=$head; fi
+            fi
+          fi
+          if [ "$release" = true ]; then
+            echo "Release on $target"
+          else
+            echo "::notice::No release for this commit, the newer commits on $BRANCH get their own run and release"
+          fi
+          {
+            echo "release=$release"
+            echo "target=$target"
+          } >> "$GITHUB_OUTPUT"
+
       # Release notes
       - name: Prepare release
         id: prepare
-        if: steps.decide.outputs.release == 'true'
+        if: steps.target.outputs.release == 'true'
         shell: bash
         env:
           IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
@@ -353,22 +399,31 @@ jobs:
           IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           DIGEST: ${{ steps.build.outputs.digest }}
           TAGS: ${{ steps.meta.outputs.tags }}
+          # Left out if this commit gets no release, see "Check for newer commits"
+          VERSION_TAG: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.version.outputs.version }}
+          RELEASE: ${{ steps.target.outputs.release }}
         run: |
-          args=()
-          while read -r tag; do
-            if [ -n "$tag" ]; then args+=(-t "$tag"); fi
-          done <<<"$TAGS"
-          docker buildx imagetools create "${args[@]}" "$IMAGE@$DIGEST"
-
+          tags=()
           while read -r tag; do
             if [ -z "$tag" ]; then continue; fi
+            if [ "$tag" = "$VERSION_TAG" ] && [ "$RELEASE" != true ]; then
+              echo "Leaving out $tag, no release for this commit"
+              continue
+            fi
+            tags+=("$tag")
+          done <<<"$TAGS"
+          args=()
+          for tag in "${tags[@]}"; do args+=(-t "$tag"); done
+          docker buildx imagetools create "${args[@]}" "$IMAGE@$DIGEST"
+
+          for tag in "${tags[@]}"; do
             got=sha256:$(docker buildx imagetools inspect --raw "$tag" | sha256sum | cut -d' ' -f1)
             echo "$tag -> $got"
             if [ "$got" != "$DIGEST" ]; then
               echo "::error::$tag doesn't point to the tested image $DIGEST"
               exit 1
             fi
-          done <<<"$TAGS"
+          done
 
   # Git tag + GitHub release for the published image. Tags and releases
   # created with the GITHUB_TOKEN don't trigger another workflow run.
@@ -386,7 +441,8 @@ jobs:
           VERSION: ${{ needs.build.outputs.version }}
           TITLE: ${{ needs.build.outputs.title }}
           NOTES: ${{ needs.build.outputs.notes }}
+          TARGET: ${{ needs.build.outputs.target }}
         run: |
           printf '%s\n' "$NOTES" > notes.md
-          gh release create "$VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+          gh release create "$VERSION" --repo "$GITHUB_REPOSITORY" --target "$TARGET" \
             --title "$TITLE" --notes-file notes.md --generate-notes
